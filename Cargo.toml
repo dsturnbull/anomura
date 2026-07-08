@@ -1,0 +1,7 @@
+[workspace]
+members = ["anomura"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+publish = false

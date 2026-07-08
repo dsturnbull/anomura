@@ -1,0 +1,1121 @@
+//! Layout trait and built-in tiling algorithms.
+//!
+//! The [`Layout`] trait is **object-safe**: concrete layouts are stored as
+//! `Box<dyn Layout>` inside workspaces, erasing the concrete type (just like
+//! xmonad's existential `Layout` wrapper).
+//!
+//! Built-in layouts:
+//!
+//! | Layout   | Description                                      |
+//! |----------|--------------------------------------------------|
+//! | [`Full`] | Fullscreen the focused window                    |
+//! | [`Tall`] | Master left, stack right (xmonad default)        |
+//! | [`Wide`] | Master top, stack bottom                         |
+//! | [`Choose`] | Cycle between multiple layouts (the `|||` combinator) |
+
+use std::any::Any;
+use std::fmt::Debug;
+
+use crate::stack::Stack;
+
+// ── Rect ─────────────────────────────────────────────────────────────────────
+
+/// A rectangle in cell (or pixel) coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    /// Construct a new rectangle.
+    pub fn new(x: i32, y: i32, w: u32, h: u32) -> Self {
+        Rect { x, y, w, h }
+    }
+
+    /// Total area in cells².
+    pub fn area(&self) -> u64 {
+        self.w as u64 * self.h as u64
+    }
+
+    /// Does this rect contain the point (px, py)?
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x && py >= self.y && px < self.x + self.w as i32 && py < self.y + self.h as i32
+    }
+
+    /// Split into left and right at the given ratio (0.0–1.0).
+    pub fn split_horizontal(&self, ratio: f64) -> (Rect, Rect) {
+        let left_w = (self.w as f64 * ratio.clamp(0.0, 1.0)).round() as u32;
+        let right_w = self.w.saturating_sub(left_w);
+        (
+            Rect {
+                x: self.x,
+                y: self.y,
+                w: left_w,
+                h: self.h,
+            },
+            Rect {
+                x: self.x + left_w as i32,
+                y: self.y,
+                w: right_w,
+                h: self.h,
+            },
+        )
+    }
+
+    /// Split into top and bottom at the given ratio (0.0–1.0).
+    pub fn split_vertical(&self, ratio: f64) -> (Rect, Rect) {
+        let top_h = (self.h as f64 * ratio.clamp(0.0, 1.0)).round() as u32;
+        let bot_h = self.h.saturating_sub(top_h);
+        (
+            Rect {
+                x: self.x,
+                y: self.y,
+                w: self.w,
+                h: top_h,
+            },
+            Rect {
+                x: self.x,
+                y: self.y + top_h as i32,
+                w: self.w,
+                h: bot_h,
+            },
+        )
+    }
+
+    /// Divide into `n` equal-height rows, distributing remainder pixels
+    /// across the first rows.
+    pub fn rows(&self, n: usize) -> Vec<Rect> {
+        if n == 0 {
+            return vec![];
+        }
+        let base_h = self.h / n as u32;
+        let remainder = (self.h % n as u32) as usize;
+        let mut result = Vec::with_capacity(n);
+        let mut y = self.y;
+        for i in 0..n {
+            let extra = if i < remainder { 1u32 } else { 0 };
+            let row_h = base_h + extra;
+            result.push(Rect {
+                x: self.x,
+                y,
+                w: self.w,
+                h: row_h,
+            });
+            y += row_h as i32;
+        }
+        result
+    }
+
+    /// Divide into `n` equal-width columns, distributing remainder pixels
+    /// across the first columns.
+    pub fn columns(&self, n: usize) -> Vec<Rect> {
+        if n == 0 {
+            return vec![];
+        }
+        let base_w = self.w / n as u32;
+        let remainder = (self.w % n as u32) as usize;
+        let mut result = Vec::with_capacity(n);
+        let mut x = self.x;
+        for i in 0..n {
+            let extra = if i < remainder { 1u32 } else { 0 };
+            let col_w = base_w + extra;
+            result.push(Rect {
+                x,
+                y: self.y,
+                w: col_w,
+                h: self.h,
+            });
+            x += col_w as i32;
+        }
+        result
+    }
+
+    /// Mirror (transpose): swap x↔y and w↔h.
+    pub fn mirror(&self) -> Rect {
+        Rect {
+            x: self.y,
+            y: self.x,
+            w: self.h,
+            h: self.w,
+        }
+    }
+
+    /// Shrink by `gap` pixels on each side. Returns a zero-area rect if the
+    /// gap is too large.
+    pub fn shrink(&self, gap: u32) -> Rect {
+        let dw = gap * 2;
+        let dh = gap * 2;
+        if self.w <= dw || self.h <= dh {
+            return Rect {
+                x: self.x,
+                y: self.y,
+                w: 0,
+                h: 0,
+            };
+        }
+        Rect {
+            x: self.x + gap as i32,
+            y: self.y + gap as i32,
+            w: self.w - dw,
+            h: self.h - dh,
+        }
+    }
+}
+
+// ── Layout Trait ──────────────────────────────────────────────────────────────
+
+/// The core layout trait. **Object-safe** — store as `Box<dyn Layout>`.
+///
+/// A layout takes a screen [`Rect`], the total number of windows, and the
+/// index of the focused window (in [`Stack::integrate`] order), and returns
+/// `(window_index, Rect)` pairs for each window that should be visible.
+/// Windows not in the output are hidden (e.g., [`Full`] hides everything
+/// except the focused window).
+pub trait Layout: Debug {
+    /// Compute placements for `window_count` windows inside `rect`.
+    ///
+    /// `focused` is the 0-based index of the focused window in integrate order.
+    /// Returns `(index, rect)` pairs — one per visible window.
+    fn layout(&self, rect: Rect, window_count: usize, focused: usize) -> Vec<(usize, Rect)>;
+
+    /// Handle a typed message (e.g. [`Resize`], [`IncMasterN`]).
+    ///
+    /// Returns `true` if the layout's internal state changed (caller should
+    /// re-render). The default implementation ignores all messages.
+    fn handle_message(&mut self, msg: &dyn Any) -> bool {
+        let _ = msg;
+        false
+    }
+
+    /// Human-readable name for the status bar / debug output.
+    fn name(&self) -> &str;
+
+    /// Clone into a heap-allocated trait object.
+    fn clone_box(&self) -> Box<dyn Layout>;
+}
+
+/// Allow `Box<dyn Layout>` to be cloned (delegates to [`Layout::clone_box`]).
+impl Clone for Box<dyn Layout> {
+    fn clone(&self) -> Self {
+        self.clone_box()
+    }
+}
+
+// ── Messages ─────────────────────────────────────────────────────────────────
+
+/// Resize the master area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resize {
+    /// Shrink master area.
+    Shrink,
+    /// Expand master area.
+    Expand,
+}
+
+/// Change the number of windows in the master area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncMasterN(pub i32);
+
+/// Switch to the next layout in a [`Choose`] combinator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NextLayout;
+
+/// Switch to the previous layout in a [`Choose`] combinator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrevLayout;
+
+// ── Full Layout ──────────────────────────────────────────────────────────────
+
+/// Fullscreen: only the focused window is visible and occupies the entire rect.
+#[derive(Debug, Clone)]
+pub struct Full;
+
+impl Layout for Full {
+    fn layout(&self, rect: Rect, window_count: usize, focused: usize) -> Vec<(usize, Rect)> {
+        if window_count == 0 {
+            return vec![];
+        }
+        let idx = focused.min(window_count.saturating_sub(1));
+        vec![(idx, rect)]
+    }
+
+    fn name(&self) -> &str {
+        "Full"
+    }
+
+    fn clone_box(&self) -> Box<dyn Layout> {
+        Box::new(self.clone())
+    }
+}
+
+// ── Tall Layout ──────────────────────────────────────────────────────────────
+
+/// Master on the **left**, stack on the **right**.
+///
+/// This is the classic xmonad default layout. The master area holds
+/// `n_master` windows; the remaining windows are stacked in equal rows
+/// on the right.
+///
+/// Responds to [`Resize`] and [`IncMasterN`] messages.
+#[derive(Debug, Clone)]
+pub struct Tall {
+    /// Number of windows in the master pane.
+    pub n_master: usize,
+    /// How much `ratio` changes per Shrink/Expand message.
+    pub ratio_increment: f64,
+    /// Fraction of screen width given to the master pane (0.0–1.0).
+    pub ratio: f64,
+}
+
+impl Tall {
+    pub fn new(n_master: usize, ratio_increment: f64, ratio: f64) -> Self {
+        Tall {
+            n_master,
+            ratio_increment,
+            ratio: ratio.clamp(0.0, 1.0),
+        }
+    }
+
+    /// `Tall 1 (3/100) (1/2)` — the xmonad default.
+    pub fn default_tall() -> Self {
+        Tall::new(1, 3.0 / 100.0, 0.5)
+    }
+}
+
+impl Layout for Tall {
+    fn layout(&self, rect: Rect, n: usize, _focused: usize) -> Vec<(usize, Rect)> {
+        tile(self.ratio, rect, self.n_master, n)
+    }
+
+    fn handle_message(&mut self, msg: &dyn Any) -> bool {
+        if let Some(resize) = msg.downcast_ref::<Resize>() {
+            match resize {
+                Resize::Shrink => {
+                    self.ratio = (self.ratio - self.ratio_increment).max(0.05);
+                    true
+                }
+                Resize::Expand => {
+                    self.ratio = (self.ratio + self.ratio_increment).min(0.95);
+                    true
+                }
+            }
+        } else if let Some(&IncMasterN(delta)) = msg.downcast_ref::<IncMasterN>() {
+            self.n_master = (self.n_master as i32 + delta).max(0) as usize;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn name(&self) -> &str {
+        "Tall"
+    }
+
+    fn clone_box(&self) -> Box<dyn Layout> {
+        Box::new(self.clone())
+    }
+}
+
+/// The core tiling function: split `rect` into master (left) and slave (right)
+/// areas at `ratio`, then divide each into equal rows.
+fn tile(ratio: f64, rect: Rect, n_master: usize, n_total: usize) -> Vec<(usize, Rect)> {
+    if n_total == 0 {
+        return vec![];
+    }
+
+    let n_master = n_master.min(n_total);
+    let n_slave = n_total - n_master;
+
+    if n_slave == 0 {
+        // Everything is master.
+        rect.rows(n_master).into_iter().enumerate().collect()
+    } else if n_master == 0 {
+        // Everything is slave.
+        rect.rows(n_slave).into_iter().enumerate().collect()
+    } else {
+        let (master_rect, slave_rect) = rect.split_horizontal(ratio);
+
+        let masters: Vec<(usize, Rect)> =
+            master_rect.rows(n_master).into_iter().enumerate().collect();
+
+        let slaves: Vec<(usize, Rect)> = slave_rect
+            .rows(n_slave)
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| (i + n_master, r))
+            .collect();
+
+        masters.into_iter().chain(slaves).collect()
+    }
+}
+
+// ── Wide Layout ──────────────────────────────────────────────────────────────
+
+/// Master on **top**, stack on the **bottom**.
+///
+/// Like [`Tall`] rotated 90°. Master windows are arranged in equal columns
+/// across the top; slave windows in equal columns across the bottom.
+///
+/// Responds to [`Resize`] and [`IncMasterN`] messages.
+#[derive(Debug, Clone)]
+pub struct Wide {
+    pub n_master: usize,
+    pub ratio_increment: f64,
+    /// Fraction of screen **height** given to master (0.0–1.0).
+    pub ratio: f64,
+}
+
+impl Wide {
+    pub fn new(n_master: usize, ratio_increment: f64, ratio: f64) -> Self {
+        Wide {
+            n_master,
+            ratio_increment,
+            ratio: ratio.clamp(0.0, 1.0),
+        }
+    }
+
+    pub fn default_wide() -> Self {
+        Wide::new(1, 3.0 / 100.0, 0.5)
+    }
+}
+
+impl Layout for Wide {
+    fn layout(&self, rect: Rect, n: usize, _focused: usize) -> Vec<(usize, Rect)> {
+        if n == 0 {
+            return vec![];
+        }
+
+        let n_master = self.n_master.min(n);
+        let n_slave = n - n_master;
+
+        if n_slave == 0 {
+            rect.columns(n_master).into_iter().enumerate().collect()
+        } else if n_master == 0 {
+            rect.columns(n_slave).into_iter().enumerate().collect()
+        } else {
+            let (master_rect, slave_rect) = rect.split_vertical(self.ratio);
+
+            let masters: Vec<(usize, Rect)> = master_rect
+                .columns(n_master)
+                .into_iter()
+                .enumerate()
+                .collect();
+
+            let slaves: Vec<(usize, Rect)> = slave_rect
+                .columns(n_slave)
+                .into_iter()
+                .enumerate()
+                .map(|(i, r)| (i + n_master, r))
+                .collect();
+
+            masters.into_iter().chain(slaves).collect()
+        }
+    }
+
+    fn handle_message(&mut self, msg: &dyn Any) -> bool {
+        if let Some(resize) = msg.downcast_ref::<Resize>() {
+            match resize {
+                Resize::Shrink => {
+                    self.ratio = (self.ratio - self.ratio_increment).max(0.05);
+                    true
+                }
+                Resize::Expand => {
+                    self.ratio = (self.ratio + self.ratio_increment).min(0.95);
+                    true
+                }
+            }
+        } else if let Some(&IncMasterN(delta)) = msg.downcast_ref::<IncMasterN>() {
+            self.n_master = (self.n_master as i32 + delta).max(0) as usize;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn name(&self) -> &str {
+        "Wide"
+    }
+
+    fn clone_box(&self) -> Box<dyn Layout> {
+        Box::new(self.clone())
+    }
+}
+
+// ── Choose Layout ────────────────────────────────────────────────────────────
+
+/// Cycle between multiple layouts — the xmonad `(|||)` combinator.
+///
+/// Responds to [`NextLayout`] and [`PrevLayout`] messages.  All other
+/// messages are forwarded to the currently active sub-layout.
+#[derive(Debug, Clone)]
+pub struct Choose {
+    layouts: Vec<Box<dyn Layout>>,
+    current: usize,
+}
+
+impl Choose {
+    /// Create from a non-empty vec of layouts.
+    ///
+    /// # Panics
+    /// Panics if `layouts` is empty.
+    pub fn new(layouts: Vec<Box<dyn Layout>>) -> Self {
+        assert!(!layouts.is_empty(), "Choose requires at least one layout");
+        Choose {
+            layouts,
+            current: 0,
+        }
+    }
+
+    /// Convenience: two layouts.
+    pub fn two(a: Box<dyn Layout>, b: Box<dyn Layout>) -> Self {
+        Choose::new(vec![a, b])
+    }
+
+    /// Convenience: three layouts.
+    pub fn three(a: Box<dyn Layout>, b: Box<dyn Layout>, c: Box<dyn Layout>) -> Self {
+        Choose::new(vec![a, b, c])
+    }
+
+    /// Name of the currently active sub-layout.
+    pub fn current_name(&self) -> &str {
+        self.layouts[self.current].name()
+    }
+
+    /// Index of the currently active sub-layout.
+    pub fn current_index(&self) -> usize {
+        self.current
+    }
+
+    /// How many sub-layouts are available.
+    pub fn len(&self) -> usize {
+        self.layouts.len()
+    }
+
+    /// Always false — a Choose always has at least one layout.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+impl Layout for Choose {
+    fn layout(&self, rect: Rect, n: usize, focused: usize) -> Vec<(usize, Rect)> {
+        self.layouts[self.current].layout(rect, n, focused)
+    }
+
+    fn handle_message(&mut self, msg: &dyn Any) -> bool {
+        if msg.downcast_ref::<NextLayout>().is_some() {
+            self.current = (self.current + 1) % self.layouts.len();
+            true
+        } else if msg.downcast_ref::<PrevLayout>().is_some() {
+            self.current = if self.current == 0 {
+                self.layouts.len() - 1
+            } else {
+                self.current - 1
+            };
+            true
+        } else {
+            // Forward to the active sub-layout.
+            self.layouts[self.current].handle_message(msg)
+        }
+    }
+
+    fn name(&self) -> &str {
+        self.layouts[self.current].name()
+    }
+
+    fn clone_box(&self) -> Box<dyn Layout> {
+        Box::new(self.clone())
+    }
+}
+
+// ── run_layout helper ────────────────────────────────────────────────────────
+
+/// Run a layout against a window [`Stack`], mapping window indices back to
+/// actual window values.
+///
+/// Returns `(window, rect)` pairs for every window the layout chose to show.
+pub fn run_layout<A: Clone>(layout: &dyn Layout, rect: Rect, stack: &Stack<A>) -> Vec<(A, Rect)> {
+    let windows = stack.integrate();
+    let focus_idx = stack.up.len(); // focus sits right after all `up` elements
+    let placements = layout.layout(rect, windows.len(), focus_idx);
+    placements
+        .into_iter()
+        .filter_map(|(idx, r)| windows.get(idx).map(|w| ((*w).clone(), r)))
+        .collect()
+}
+
+/// Convenience: run the layout for an `Option<Stack>`. Returns an empty vec
+/// if the stack is `None`.
+pub fn run_layout_maybe<A: Clone>(
+    layout: &dyn Layout,
+    rect: Rect,
+    stack: Option<&Stack<A>>,
+) -> Vec<(A, Rect)> {
+    match stack {
+        Some(s) => run_layout(layout, rect, s),
+        None => vec![],
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn screen() -> Rect {
+        Rect::new(0, 0, 120, 40)
+    }
+
+    fn make_stack(n: usize) -> Stack<u32> {
+        Stack::differentiate(0..n as u32).unwrap()
+    }
+
+    // -- Rect -----------------------------------------------------------------
+
+    #[test]
+    fn rect_area() {
+        assert_eq!(Rect::new(0, 0, 10, 20).area(), 200);
+    }
+
+    #[test]
+    fn rect_contains() {
+        let r = Rect::new(5, 5, 10, 10);
+        assert!(r.contains(5, 5));
+        assert!(r.contains(14, 14));
+        assert!(!r.contains(15, 15));
+        assert!(!r.contains(4, 5));
+    }
+
+    #[test]
+    fn rect_split_horizontal_halves() {
+        let r = Rect::new(0, 0, 100, 40);
+        let (left, right) = r.split_horizontal(0.5);
+        assert_eq!(left.w, 50);
+        assert_eq!(right.w, 50);
+        assert_eq!(right.x, 50);
+        assert_eq!(left.h, 40);
+        assert_eq!(right.h, 40);
+    }
+
+    #[test]
+    fn rect_split_horizontal_preserves_total_width() {
+        let r = Rect::new(10, 20, 101, 40);
+        let (left, right) = r.split_horizontal(0.33);
+        assert_eq!(left.w + right.w, 101);
+        assert_eq!(left.x, 10);
+        assert_eq!(right.x, 10 + left.w as i32);
+    }
+
+    #[test]
+    fn rect_split_vertical_halves() {
+        let r = Rect::new(0, 0, 100, 40);
+        let (top, bot) = r.split_vertical(0.5);
+        assert_eq!(top.h, 20);
+        assert_eq!(bot.h, 20);
+        assert_eq!(bot.y, 20);
+    }
+
+    #[test]
+    fn rect_rows_divide_evenly() {
+        let r = Rect::new(0, 0, 100, 40);
+        let rows = r.rows(4);
+        assert_eq!(rows.len(), 4);
+        for row in &rows {
+            assert_eq!(row.h, 10);
+            assert_eq!(row.w, 100);
+        }
+        assert_eq!(rows[0].y, 0);
+        assert_eq!(rows[1].y, 10);
+        assert_eq!(rows[2].y, 20);
+        assert_eq!(rows[3].y, 30);
+    }
+
+    #[test]
+    fn rect_rows_distribute_remainder() {
+        let r = Rect::new(0, 0, 100, 10);
+        let rows = r.rows(3);
+        // 10 / 3 = 3 remainder 1 → first row gets 4, rest get 3
+        assert_eq!(rows.len(), 3);
+        let total_h: u32 = rows.iter().map(|r| r.h).sum();
+        assert_eq!(total_h, 10);
+        assert_eq!(rows[0].h, 4);
+        assert_eq!(rows[1].h, 3);
+        assert_eq!(rows[2].h, 3);
+    }
+
+    #[test]
+    fn rect_rows_zero() {
+        assert!(Rect::new(0, 0, 100, 40).rows(0).is_empty());
+    }
+
+    #[test]
+    fn rect_columns_divide_evenly() {
+        let r = Rect::new(0, 0, 120, 40);
+        let cols = r.columns(3);
+        assert_eq!(cols.len(), 3);
+        assert_eq!(cols[0].w, 40);
+        assert_eq!(cols[1].w, 40);
+        assert_eq!(cols[2].w, 40);
+    }
+
+    #[test]
+    fn rect_columns_distribute_remainder() {
+        let r = Rect::new(0, 0, 10, 40);
+        let cols = r.columns(3);
+        let total_w: u32 = cols.iter().map(|c| c.w).sum();
+        assert_eq!(total_w, 10);
+    }
+
+    #[test]
+    fn rect_mirror() {
+        let r = Rect::new(1, 2, 30, 40);
+        let m = r.mirror();
+        assert_eq!(m, Rect::new(2, 1, 40, 30));
+        assert_eq!(m.mirror(), r);
+    }
+
+    #[test]
+    fn rect_shrink() {
+        let r = Rect::new(10, 20, 100, 80);
+        let s = r.shrink(5);
+        assert_eq!(s, Rect::new(15, 25, 90, 70));
+    }
+
+    #[test]
+    fn rect_shrink_too_much() {
+        let r = Rect::new(0, 0, 4, 4);
+        let s = r.shrink(3);
+        assert_eq!(s.w, 0);
+        assert_eq!(s.h, 0);
+    }
+
+    // -- Full -----------------------------------------------------------------
+
+    #[test]
+    fn full_shows_only_focused() {
+        let r = screen();
+        let result = Full.layout(r, 5, 2);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0], (2, r));
+    }
+
+    #[test]
+    fn full_zero_windows() {
+        assert!(Full.layout(screen(), 0, 0).is_empty());
+    }
+
+    #[test]
+    fn full_clamps_focused_index() {
+        let r = screen();
+        // focused=10 but only 3 windows → should clamp to 2
+        let result = Full.layout(r, 3, 10);
+        assert_eq!(result[0].0, 2);
+    }
+
+    #[test]
+    fn full_name() {
+        assert_eq!(Full.name(), "Full");
+    }
+
+    #[test]
+    fn full_clone_box() {
+        let b: Box<dyn Layout> = Full.clone_box();
+        assert_eq!(b.name(), "Full");
+    }
+
+    // -- Tall -----------------------------------------------------------------
+
+    #[test]
+    fn tall_single_window_fills_screen() {
+        let r = screen();
+        let tall = Tall::default_tall();
+        let result = tall.layout(r, 1, 0);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0], (0, r));
+    }
+
+    #[test]
+    fn tall_two_windows_split_horizontally() {
+        let r = Rect::new(0, 0, 100, 40);
+        let tall = Tall::new(1, 0.03, 0.5);
+        let result = tall.layout(r, 2, 0);
+        assert_eq!(result.len(), 2);
+        let (idx_m, rect_m) = result[0];
+        let (idx_s, rect_s) = result[1];
+        assert_eq!(idx_m, 0);
+        assert_eq!(idx_s, 1);
+        assert_eq!(rect_m.w, 50);
+        assert_eq!(rect_s.w, 50);
+        assert_eq!(rect_m.h, 40);
+        assert_eq!(rect_s.h, 40);
+        assert_eq!(rect_m.x, 0);
+        assert_eq!(rect_s.x, 50);
+    }
+
+    #[test]
+    fn tall_three_windows() {
+        let r = Rect::new(0, 0, 100, 40);
+        let tall = Tall::new(1, 0.03, 0.5);
+        let result = tall.layout(r, 3, 0);
+        assert_eq!(result.len(), 3);
+        // Master
+        assert_eq!(result[0].1.w, 50);
+        assert_eq!(result[0].1.h, 40);
+        // Two slaves split the right half into rows
+        assert_eq!(result[1].1.w, 50);
+        assert_eq!(result[2].1.w, 50);
+        assert_eq!(result[1].1.h + result[2].1.h, 40);
+    }
+
+    #[test]
+    fn tall_zero_windows() {
+        assert!(Tall::default_tall().layout(screen(), 0, 0).is_empty());
+    }
+
+    #[test]
+    fn tall_two_masters() {
+        let r = Rect::new(0, 0, 100, 40);
+        let tall = Tall::new(2, 0.03, 0.5);
+        let result = tall.layout(r, 4, 0);
+        assert_eq!(result.len(), 4);
+        // First two are in the master (left) area
+        assert_eq!(result[0].1.x, 0);
+        assert_eq!(result[1].1.x, 0);
+        // Last two are in the slave (right) area
+        assert_eq!(result[2].1.x, 50);
+        assert_eq!(result[3].1.x, 50);
+    }
+
+    #[test]
+    fn tall_more_masters_than_windows() {
+        let r = Rect::new(0, 0, 100, 40);
+        let tall = Tall::new(5, 0.03, 0.5);
+        let result = tall.layout(r, 3, 0);
+        // All windows are masters, fills the whole screen
+        assert_eq!(result.len(), 3);
+        for (_, rect) in &result {
+            assert_eq!(rect.w, 100);
+        }
+    }
+
+    #[test]
+    fn tall_resize_shrink() {
+        let mut tall = Tall::new(1, 0.1, 0.5);
+        assert!(tall.handle_message(&Resize::Shrink));
+        assert!((tall.ratio - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tall_resize_expand() {
+        let mut tall = Tall::new(1, 0.1, 0.5);
+        assert!(tall.handle_message(&Resize::Expand));
+        assert!((tall.ratio - 0.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tall_resize_clamps() {
+        let mut tall = Tall::new(1, 0.5, 0.1);
+        tall.handle_message(&Resize::Shrink);
+        assert!(tall.ratio >= 0.05);
+
+        let mut tall2 = Tall::new(1, 0.5, 0.9);
+        tall2.handle_message(&Resize::Expand);
+        assert!(tall2.ratio <= 0.95);
+    }
+
+    #[test]
+    fn tall_inc_master() {
+        let mut tall = Tall::new(1, 0.03, 0.5);
+        assert!(tall.handle_message(&IncMasterN(1)));
+        assert_eq!(tall.n_master, 2);
+        assert!(tall.handle_message(&IncMasterN(-3)));
+        assert_eq!(tall.n_master, 0); // clamped at 0
+    }
+
+    #[test]
+    fn tall_ignores_unknown_message() {
+        let mut tall = Tall::default_tall();
+        assert!(!tall.handle_message(&NextLayout));
+    }
+
+    #[test]
+    fn tall_name() {
+        assert_eq!(Tall::default_tall().name(), "Tall");
+    }
+
+    // -- Wide -----------------------------------------------------------------
+
+    #[test]
+    fn wide_single_window_fills_screen() {
+        let r = screen();
+        let wide = Wide::default_wide();
+        let result = wide.layout(r, 1, 0);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0], (0, r));
+    }
+
+    #[test]
+    fn wide_two_windows_split_vertically() {
+        let r = Rect::new(0, 0, 100, 40);
+        let wide = Wide::new(1, 0.03, 0.5);
+        let result = wide.layout(r, 2, 0);
+        assert_eq!(result.len(), 2);
+        let (_, rect_m) = result[0];
+        let (_, rect_s) = result[1];
+        assert_eq!(rect_m.h, 20);
+        assert_eq!(rect_s.h, 20);
+        assert_eq!(rect_m.y, 0);
+        assert_eq!(rect_s.y, 20);
+        assert_eq!(rect_m.w, 100);
+        assert_eq!(rect_s.w, 100);
+    }
+
+    #[test]
+    fn wide_name() {
+        assert_eq!(Wide::default_wide().name(), "Wide");
+    }
+
+    // -- Choose ---------------------------------------------------------------
+
+    #[test]
+    fn choose_starts_with_first_layout() {
+        let choose = Choose::two(Box::new(Tall::default_tall()), Box::new(Full));
+        assert_eq!(choose.name(), "Tall");
+        assert_eq!(choose.current_index(), 0);
+    }
+
+    #[test]
+    fn choose_next_cycles() {
+        let mut choose = Choose::two(Box::new(Tall::default_tall()), Box::new(Full));
+        assert!(choose.handle_message(&NextLayout));
+        assert_eq!(choose.name(), "Full");
+        assert!(choose.handle_message(&NextLayout));
+        assert_eq!(choose.name(), "Tall"); // wrapped
+    }
+
+    #[test]
+    fn choose_prev_cycles() {
+        let mut choose = Choose::two(Box::new(Tall::default_tall()), Box::new(Full));
+        assert!(choose.handle_message(&PrevLayout));
+        assert_eq!(choose.name(), "Full"); // wrapped backwards
+        assert!(choose.handle_message(&PrevLayout));
+        assert_eq!(choose.name(), "Tall");
+    }
+
+    #[test]
+    fn choose_forwards_messages_to_active() {
+        let mut choose = Choose::two(Box::new(Tall::new(1, 0.1, 0.5)), Box::new(Full));
+        // Forward Resize to the active Tall layout
+        assert!(choose.handle_message(&Resize::Expand));
+        // The Tall inside should have changed
+        let result = choose.layout(Rect::new(0, 0, 100, 40), 2, 0);
+        // Master area should now be wider than 50
+        assert!(result[0].1.w > 50);
+    }
+
+    #[test]
+    fn choose_delegates_layout_to_current() {
+        let r = screen();
+        let choose = Choose::two(Box::new(Tall::default_tall()), Box::new(Full));
+        // Should produce Tall layout (multiple rects)
+        let result = choose.layout(r, 3, 0);
+        assert_eq!(result.len(), 3);
+    }
+
+    #[test]
+    fn choose_clone() {
+        let choose = Choose::two(Box::new(Tall::default_tall()), Box::new(Full));
+        let cloned = choose.clone();
+        assert_eq!(cloned.name(), choose.name());
+        assert_eq!(cloned.len(), choose.len());
+    }
+
+    #[test]
+    #[should_panic]
+    fn choose_empty_panics() {
+        Choose::new(vec![]);
+    }
+
+    // -- run_layout -----------------------------------------------------------
+
+    #[test]
+    fn run_layout_maps_indices_to_windows() {
+        let stack = make_stack(3); // windows 0, 1, 2 with focus on 0
+        let result = run_layout(&Tall::default_tall(), screen(), &stack);
+        assert_eq!(result.len(), 3);
+        let ids: Vec<u32> = result.iter().map(|&(id, _)| id).collect();
+        assert_eq!(ids, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn run_layout_full_returns_focused() {
+        let mut stack = make_stack(5);
+        stack.focus_down();
+        stack.focus_down(); // focus on window 2
+        let result = run_layout(&Full, screen(), &stack);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, 2);
+    }
+
+    #[test]
+    fn run_layout_maybe_none() {
+        assert!(run_layout_maybe::<u32>(&Full, screen(), None).is_empty());
+    }
+
+    #[test]
+    fn run_layout_maybe_some() {
+        let stack = make_stack(3);
+        let result = run_layout_maybe(&Tall::default_tall(), screen(), Some(&stack));
+        assert_eq!(result.len(), 3);
+    }
+
+    // -- Property: rects fit within screen ------------------------------------
+
+    fn all_rects_within(screen: Rect, placements: &[(usize, Rect)]) {
+        for &(idx, r) in placements {
+            assert!(
+                r.x >= screen.x,
+                "window {idx}: x={} < screen.x={}",
+                r.x,
+                screen.x
+            );
+            assert!(
+                r.y >= screen.y,
+                "window {idx}: y={} < screen.y={}",
+                r.y,
+                screen.y
+            );
+            assert!(
+                r.x + r.w as i32 <= screen.x + screen.w as i32,
+                "window {idx}: right edge {} > screen right {}",
+                r.x + r.w as i32,
+                screen.x + screen.w as i32
+            );
+            assert!(
+                r.y + r.h as i32 <= screen.y + screen.h as i32,
+                "window {idx}: bottom edge {} > screen bottom {}",
+                r.y + r.h as i32,
+                screen.y + screen.h as i32
+            );
+        }
+    }
+
+    #[test]
+    fn tall_rects_fit_within_screen() {
+        let r = screen();
+        for n in 1..=10 {
+            let result = Tall::default_tall().layout(r, n, 0);
+            all_rects_within(r, &result);
+        }
+    }
+
+    #[test]
+    fn wide_rects_fit_within_screen() {
+        let r = screen();
+        for n in 1..=10 {
+            let result = Wide::default_wide().layout(r, n, 0);
+            all_rects_within(r, &result);
+        }
+    }
+
+    #[test]
+    fn full_rect_fits_within_screen() {
+        let r = screen();
+        let result = Full.layout(r, 5, 3);
+        all_rects_within(r, &result);
+    }
+
+    // -- Property: Tall covers entire screen area -----------------------------
+
+    #[test]
+    fn tall_total_area_equals_screen_area() {
+        let r = Rect::new(0, 0, 120, 40);
+        for n in 1..=8 {
+            let result = Tall::default_tall().layout(r, n, 0);
+            let total: u64 = result.iter().map(|(_, r)| r.area()).sum();
+            assert_eq!(
+                total,
+                r.area(),
+                "Tall with {} windows: total area {} != screen area {}",
+                n,
+                total,
+                r.area()
+            );
+        }
+    }
+
+    // -- Property: Tall windows don't overlap ---------------------------------
+
+    fn rects_overlap(a: &Rect, b: &Rect) -> bool {
+        let a_right = a.x + a.w as i32;
+        let b_right = b.x + b.w as i32;
+        let a_bottom = a.y + a.h as i32;
+        let b_bottom = b.y + b.h as i32;
+        a.x < b_right && b.x < a_right && a.y < b_bottom && b.y < a_bottom
+    }
+
+    #[test]
+    fn tall_windows_dont_overlap() {
+        let r = Rect::new(0, 0, 120, 40);
+        for n in 2..=8 {
+            let result = Tall::default_tall().layout(r, n, 0);
+            for i in 0..result.len() {
+                for j in (i + 1)..result.len() {
+                    assert!(
+                        !rects_overlap(&result[i].1, &result[j].1),
+                        "Tall n={}: windows {} and {} overlap:\n  {:?}\n  {:?}",
+                        n,
+                        result[i].0,
+                        result[j].0,
+                        result[i].1,
+                        result[j].1,
+                    );
+                }
+            }
+        }
+    }
+
+    // -- Property: all indices are unique and in range -------------------------
+
+    #[test]
+    fn tall_indices_unique_and_in_range() {
+        let r = screen();
+        for n in 1..=10 {
+            let result = Tall::default_tall().layout(r, n, 0);
+            assert_eq!(result.len(), n);
+            let mut indices: Vec<usize> = result.iter().map(|&(i, _)| i).collect();
+            indices.sort();
+            indices.dedup();
+            assert_eq!(indices.len(), n, "duplicate indices for n={}", n);
+            for &idx in &indices {
+                assert!(idx < n, "index {} out of range for n={}", idx, n);
+            }
+        }
+    }
+
+    // -- Tall with non-zero origin --------------------------------------------
+
+    #[test]
+    fn tall_respects_screen_origin() {
+        let r = Rect::new(10, 20, 100, 40);
+        let result = Tall::default_tall().layout(r, 2, 0);
+        assert_eq!(result[0].1.x, 10);
+        assert_eq!(result[0].1.y, 20);
+    }
+
+    // -- Wide property: total area --------------------------------------------
+
+    #[test]
+    fn wide_total_area_equals_screen_area() {
+        let r = Rect::new(0, 0, 120, 40);
+        for n in 1..=8 {
+            let result = Wide::default_wide().layout(r, n, 0);
+            let total: u64 = result.iter().map(|(_, r)| r.area()).sum();
+            assert_eq!(total, r.area(), "Wide n={}", n);
+        }
+    }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "anomura"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "A renderer-agnostic tiling window manager core, inspired by xmonad"
+license = "BSD-3-Clause"
+
+[dependencies]
