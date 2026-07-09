@@ -7,15 +7,65 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
+use crate::layout::Rect;
 use crate::stack::Stack;
 
 /// A rectangle expressed in rationals (0.0–1.0), used for floating windows.
+///
+/// The four fields are fractions of a container rect: `x`/`y` position the
+/// top-left corner, `w`/`h` size the rect, all as a fraction of the
+/// container's width/height. This lets a floating window keep its relative
+/// placement when the container is resized.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RationalRect {
     pub x: f64,
     pub y: f64,
     pub w: f64,
     pub h: f64,
+}
+
+impl RationalRect {
+    /// Construct a new rational rect from fractional coordinates.
+    pub fn new(x: f64, y: f64, w: f64, h: f64) -> Self {
+        RationalRect { x, y, w, h }
+    }
+
+    /// A centred rect covering `frac` of the container in each dimension
+    /// (e.g. `centred(0.5)` is a half-width, half-height rect in the middle).
+    /// `frac` is clamped to `0.0..=1.0`.
+    pub fn centred(frac: f64) -> Self {
+        let frac = frac.clamp(0.0, 1.0);
+        let offset = (1.0 - frac) / 2.0;
+        RationalRect {
+            x: offset,
+            y: offset,
+            w: frac,
+            h: frac,
+        }
+    }
+
+    /// Resolve these fractions against a concrete `container` rect, producing a
+    /// pixel/cell [`Rect`]. Fractions are taken relative to the container's own
+    /// width/height and offset by its origin, and the result is clamped so it
+    /// never extends past the container's right/bottom edge.
+    pub fn resolve(&self, container: Rect) -> Rect {
+        let cw = container.w as f64;
+        let ch = container.h as f64;
+        // Offset of the top-left corner, clamped into the container.
+        let ox = (cw * self.x.clamp(0.0, 1.0)).round().max(0.0);
+        let oy = (ch * self.y.clamp(0.0, 1.0)).round().max(0.0);
+        // Requested size, then trimmed to whatever room is left after the offset.
+        let rw = (cw * self.w.clamp(0.0, 1.0)).round().max(0.0);
+        let rh = (ch * self.h.clamp(0.0, 1.0)).round().max(0.0);
+        let w = rw.min((cw - ox).max(0.0)) as u32;
+        let h = rh.min((ch - oy).max(0.0)) as u32;
+        Rect {
+            x: container.x + ox as i32,
+            y: container.y + oy as i32,
+            w,
+            h,
+        }
+    }
 }
 
 /// A workspace: a tag, a layout, and an optional window stack.
@@ -464,6 +514,55 @@ impl<I: Eq, L, A, SID, SD> StackSet<I, L, A, SID, SD> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- RationalRect ---------------------------------------------------------
+
+    #[test]
+    fn rational_rect_resolve_full_covers_container() {
+        let container = Rect::new(10, 20, 100, 40);
+        let full = RationalRect::new(0.0, 0.0, 1.0, 1.0);
+        assert_eq!(full.resolve(container), container);
+    }
+
+    #[test]
+    fn rational_rect_resolve_centred_half() {
+        let container = Rect::new(0, 0, 100, 40);
+        let half = RationalRect::centred(0.5);
+        // Half width/height, centred: offset a quarter in each axis.
+        assert_eq!(half.resolve(container), Rect::new(25, 10, 50, 20));
+    }
+
+    #[test]
+    fn rational_rect_resolve_offset_origin() {
+        // Fractions are relative to the container's own size and origin.
+        let container = Rect::new(200, 100, 80, 60);
+        let r = RationalRect::new(0.5, 0.5, 0.5, 0.5);
+        assert_eq!(r.resolve(container), Rect::new(240, 130, 40, 30));
+    }
+
+    #[test]
+    fn rational_rect_resolve_clamps_to_container() {
+        // Oversized / out-of-range fractions never spill past the edge.
+        let container = Rect::new(0, 0, 100, 40);
+        let overflow = RationalRect::new(0.8, 0.8, 0.5, 0.5);
+        let resolved = overflow.resolve(container);
+        assert!(resolved.x + resolved.w as i32 <= container.x + container.w as i32);
+        assert!(resolved.y + resolved.h as i32 <= container.y + container.h as i32);
+        // Origin lands at 80% and the width is trimmed to the remaining 20%.
+        assert_eq!(resolved, Rect::new(80, 32, 20, 8));
+    }
+
+    #[test]
+    fn rational_rect_centred_clamps_frac() {
+        assert_eq!(
+            RationalRect::centred(2.0),
+            RationalRect::new(0.0, 0.0, 1.0, 1.0)
+        );
+        assert_eq!(
+            RationalRect::centred(-1.0),
+            RationalRect::new(0.5, 0.5, 0.0, 0.0)
+        );
+    }
 
     /// Helper: create a StackSet with N workspaces on 1 screen, using &str
     /// tags and () as layout.
