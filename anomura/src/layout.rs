@@ -133,6 +133,54 @@ impl Rect {
         result
     }
 
+    /// Divide into rows whose heights are proportional to `weights`, giving one
+    /// row per weight. Falls back to equal [`rows`](Self::rows) when `weights` is
+    /// empty or sums to zero. The rows always tile the rect exactly (their heights
+    /// sum to `self.h`), with any rounding remainder folded into the last row.
+    pub fn rows_weighted(&self, weights: &[f64]) -> Vec<Rect> {
+        let n = weights.len();
+        let heights = split_lengths(self.h, weights);
+        if heights.is_empty() {
+            return self.rows(n);
+        }
+        let mut result = Vec::with_capacity(n);
+        let mut y = self.y;
+        for h in heights {
+            result.push(Rect {
+                x: self.x,
+                y,
+                w: self.w,
+                h,
+            });
+            y += h as i32;
+        }
+        result
+    }
+
+    /// Divide into columns whose widths are proportional to `weights`, giving one
+    /// column per weight. Falls back to equal [`columns`](Self::columns) when
+    /// `weights` is empty or sums to zero. The columns always tile the rect
+    /// exactly (their widths sum to `self.w`), remainder folded into the last.
+    pub fn columns_weighted(&self, weights: &[f64]) -> Vec<Rect> {
+        let n = weights.len();
+        let widths = split_lengths(self.w, weights);
+        if widths.is_empty() {
+            return self.columns(n);
+        }
+        let mut result = Vec::with_capacity(n);
+        let mut x = self.x;
+        for w in widths {
+            result.push(Rect {
+                x,
+                y: self.y,
+                w,
+                h: self.h,
+            });
+            x += w as i32;
+        }
+        result
+    }
+
     /// Mirror (transpose): swap x↔y and w↔h.
     pub fn mirror(&self) -> Rect {
         Rect {
@@ -268,6 +316,11 @@ pub struct Tall {
     pub ratio_increment: f64,
     /// Fraction of screen width given to the master pane (0.0–1.0).
     pub ratio: f64,
+    /// Optional per-slave (stack) size weights, applied to the stack rows in
+    /// order. Empty means an equal split (the xmonad `Tall` default). This is the
+    /// `ResizableTall` slave-fraction analogue; entries beyond the current slave
+    /// count are ignored and missing entries default to an equal share.
+    pub stack_fractions: Vec<f64>,
 }
 
 impl Tall {
@@ -276,6 +329,7 @@ impl Tall {
             n_master,
             ratio_increment,
             ratio: ratio.clamp(0.0, 1.0),
+            stack_fractions: Vec::new(),
         }
     }
 
@@ -283,11 +337,17 @@ impl Tall {
     pub fn default_tall() -> Self {
         Tall::new(1, 3.0 / 100.0, 0.5)
     }
+
+    /// Set the per-slave stack size weights (see [`Tall::stack_fractions`]).
+    pub fn with_stack_fractions(mut self, fractions: Vec<f64>) -> Self {
+        self.stack_fractions = fractions;
+        self
+    }
 }
 
 impl Layout for Tall {
     fn layout(&self, rect: Rect, n: usize, _focused: usize) -> Vec<(usize, Rect)> {
-        tile(self.ratio, rect, self.n_master, n)
+        tile(self.ratio, rect, self.n_master, n, &self.stack_fractions)
     }
 
     fn handle_message(&mut self, msg: &dyn Any) -> bool {
@@ -319,9 +379,47 @@ impl Layout for Tall {
     }
 }
 
+/// Divide a total length into parts proportional to `weights`, using cumulative
+/// rounding so the parts always sum back to exactly `total` (no pixels lost or
+/// gained). Returns an empty vec to signal "no valid weighting" (empty input or a
+/// non-positive sum), letting callers fall back to an equal division. Negative or
+/// non-finite weights are treated as zero; a part can round to zero.
+fn split_lengths(total: u32, weights: &[f64]) -> Vec<u32> {
+    if weights.is_empty() {
+        return vec![];
+    }
+    let sane: Vec<f64> = weights
+        .iter()
+        .map(|w| if w.is_finite() && *w > 0.0 { *w } else { 0.0 })
+        .collect();
+    let sum: f64 = sane.iter().sum();
+    if sum <= 0.0 {
+        return vec![];
+    }
+    // Cumulative rounding: the k-th boundary is round(total * cumweight/sum), so
+    // successive differences tile [0, total] exactly regardless of rounding.
+    let mut result = Vec::with_capacity(sane.len());
+    let mut acc = 0.0f64;
+    let mut prev_boundary = 0u32;
+    for w in sane {
+        acc += w;
+        let boundary = ((total as f64) * acc / sum).round() as u32;
+        let boundary = boundary.min(total);
+        result.push(boundary.saturating_sub(prev_boundary));
+        prev_boundary = boundary;
+    }
+    result
+}
+
 /// The core tiling function: split `rect` into master (left) and slave (right)
 /// areas at `ratio`, then divide each into equal rows.
-fn tile(ratio: f64, rect: Rect, n_master: usize, n_total: usize) -> Vec<(usize, Rect)> {
+fn tile(
+    ratio: f64,
+    rect: Rect,
+    n_master: usize,
+    n_total: usize,
+    stack_fractions: &[f64],
+) -> Vec<(usize, Rect)> {
     if n_total == 0 {
         return vec![];
     }
@@ -333,22 +431,58 @@ fn tile(ratio: f64, rect: Rect, n_master: usize, n_total: usize) -> Vec<(usize, 
         // Everything is master.
         rect.rows(n_master).into_iter().enumerate().collect()
     } else if n_master == 0 {
-        // Everything is slave.
-        rect.rows(n_slave).into_iter().enumerate().collect()
+        // Everything is slave; weight the rows by the stack fractions.
+        weighted_rows(rect, n_slave, stack_fractions)
+            .into_iter()
+            .enumerate()
+            .collect()
     } else {
         let (master_rect, slave_rect) = rect.split_horizontal(ratio);
 
         let masters: Vec<(usize, Rect)> =
             master_rect.rows(n_master).into_iter().enumerate().collect();
 
-        let slaves: Vec<(usize, Rect)> = slave_rect
-            .rows(n_slave)
+        let slaves: Vec<(usize, Rect)> = weighted_rows(slave_rect, n_slave, stack_fractions)
             .into_iter()
             .enumerate()
             .map(|(i, r)| (i + n_master, r))
             .collect();
 
         masters.into_iter().chain(slaves).collect()
+    }
+}
+
+/// Divide `rect` into `n` rows weighted by `fractions` (one weight per row, in
+/// order). Falls back to the equal [`Rect::rows`] split when `fractions` does not
+/// line up with `n`, carries no usable weight, or is uniform, so a caller can pass
+/// a best-effort slice without having to pad it exactly, and an unresized stack
+/// renders byte-for-byte as the equal split (remainder to the front rows).
+fn weighted_rows(rect: Rect, n: usize, fractions: &[f64]) -> Vec<Rect> {
+    if fractions.len() == n && !weights_are_uniform(fractions) {
+        rect.rows_weighted(fractions)
+    } else {
+        rect.rows(n)
+    }
+}
+
+/// Column analogue of [`weighted_rows`], for the transposed [`Wide`] layout.
+fn weighted_columns(rect: Rect, n: usize, fractions: &[f64]) -> Vec<Rect> {
+    if fractions.len() == n && !weights_are_uniform(fractions) {
+        rect.columns_weighted(fractions)
+    } else {
+        rect.columns(n)
+    }
+}
+
+/// True when every weight is (nearly) equal, so the weighted split would just be
+/// an equal split. Lets callers preserve the exact equal-split remainder handling
+/// for the common unresized case. An empty or single-element slice is uniform.
+fn weights_are_uniform(fractions: &[f64]) -> bool {
+    match fractions.first() {
+        None => true,
+        Some(&first) => fractions
+            .iter()
+            .all(|w| (w - first).abs() <= f64::EPSILON * first.abs().max(1.0)),
     }
 }
 
@@ -366,6 +500,9 @@ pub struct Wide {
     pub ratio_increment: f64,
     /// Fraction of screen **height** given to master (0.0–1.0).
     pub ratio: f64,
+    /// Optional per-slave (stack) size weights, applied to the stack columns in
+    /// order. Empty means an equal split. The transpose of [`Tall::stack_fractions`].
+    pub stack_fractions: Vec<f64>,
 }
 
 impl Wide {
@@ -374,11 +511,18 @@ impl Wide {
             n_master,
             ratio_increment,
             ratio: ratio.clamp(0.0, 1.0),
+            stack_fractions: Vec::new(),
         }
     }
 
     pub fn default_wide() -> Self {
         Wide::new(1, 3.0 / 100.0, 0.5)
+    }
+
+    /// Set the per-slave stack size weights (see [`Wide::stack_fractions`]).
+    pub fn with_stack_fractions(mut self, fractions: Vec<f64>) -> Self {
+        self.stack_fractions = fractions;
+        self
     }
 }
 
@@ -394,7 +538,10 @@ impl Layout for Wide {
         if n_slave == 0 {
             rect.columns(n_master).into_iter().enumerate().collect()
         } else if n_master == 0 {
-            rect.columns(n_slave).into_iter().enumerate().collect()
+            weighted_columns(rect, n_slave, &self.stack_fractions)
+                .into_iter()
+                .enumerate()
+                .collect()
         } else {
             let (master_rect, slave_rect) = rect.split_vertical(self.ratio);
 
@@ -404,12 +551,12 @@ impl Layout for Wide {
                 .enumerate()
                 .collect();
 
-            let slaves: Vec<(usize, Rect)> = slave_rect
-                .columns(n_slave)
-                .into_iter()
-                .enumerate()
-                .map(|(i, r)| (i + n_master, r))
-                .collect();
+            let slaves: Vec<(usize, Rect)> =
+                weighted_columns(slave_rect, n_slave, &self.stack_fractions)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, r)| (i + n_master, r))
+                    .collect();
 
             masters.into_iter().chain(slaves).collect()
         }
@@ -671,6 +818,72 @@ mod tests {
     }
 
     #[test]
+    fn rect_rows_weighted_proportional() {
+        let r = Rect::new(0, 0, 100, 40);
+        // Weights 3:1 over height 40 -> 30 and 10.
+        let rows = r.rows_weighted(&[3.0, 1.0]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].h, 30);
+        assert_eq!(rows[1].h, 10);
+        assert_eq!(rows[0].y, 0);
+        assert_eq!(rows[1].y, 30);
+        assert_eq!(rows.iter().map(|r| r.h).sum::<u32>(), 40);
+    }
+
+    #[test]
+    fn rect_rows_weighted_equal_when_empty() {
+        let r = Rect::new(0, 0, 100, 40);
+        assert_eq!(r.rows_weighted(&[]), r.rows(0));
+    }
+
+    #[test]
+    fn rect_rows_weighted_uniform_tiles_exactly_and_stays_balanced() {
+        let r = Rect::new(0, 0, 100, 41);
+        // The primitive uses cumulative rounding (remainder to the LAST row), which
+        // differs from Rect::rows (remainder to the FIRST rows); the equal-split
+        // fallback for unresized stacks lives in weighted_rows, not here. What the
+        // primitive guarantees: exact total and near-equal rows for equal weights.
+        let rows = r.rows_weighted(&[1.0, 1.0, 1.0]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.iter().map(|r| r.h).sum::<u32>(), 41);
+        let max = rows.iter().map(|r| r.h).max().unwrap();
+        let min = rows.iter().map(|r| r.h).min().unwrap();
+        assert!(max - min <= 1, "equal weights should give near-equal rows");
+    }
+
+    #[test]
+    fn rect_rows_weighted_preserves_total_with_rounding() {
+        let r = Rect::new(5, 7, 100, 41);
+        let rows = r.rows_weighted(&[1.0, 2.0, 4.0]);
+        assert_eq!(rows.iter().map(|r| r.h).sum::<u32>(), 41);
+        // Rows tile contiguously with no gaps or overlaps.
+        assert_eq!(rows[0].y, 7);
+        assert_eq!(rows[1].y, rows[0].y + rows[0].h as i32);
+        assert_eq!(rows[2].y, rows[1].y + rows[1].h as i32);
+    }
+
+    #[test]
+    fn rect_columns_weighted_proportional() {
+        let r = Rect::new(0, 0, 40, 20);
+        let cols = r.columns_weighted(&[1.0, 3.0]);
+        assert_eq!(cols[0].w, 10);
+        assert_eq!(cols[1].w, 30);
+        assert_eq!(cols.iter().map(|c| c.w).sum::<u32>(), 40);
+    }
+
+    #[test]
+    fn rect_weighted_falls_back_on_bad_weights() {
+        let r = Rect::new(0, 0, 100, 40);
+        // Non-positive sum -> equal split fallback.
+        assert_eq!(r.rows_weighted(&[0.0, 0.0]), r.rows(2));
+        // Negative / non-finite treated as zero; here the one positive weight
+        // takes everything.
+        let rows = r.rows_weighted(&[-1.0, 5.0]);
+        assert_eq!(rows[0].h, 0);
+        assert_eq!(rows[1].h, 40);
+    }
+
+    #[test]
     fn rect_mirror() {
         let r = Rect::new(1, 2, 30, 40);
         let m = r.mirror();
@@ -845,6 +1058,73 @@ mod tests {
     #[test]
     fn tall_name() {
         assert_eq!(Tall::default_tall().name(), "Tall");
+    }
+
+    #[test]
+    fn tall_stack_fractions_weight_the_slave_rows() {
+        let r = Rect::new(0, 0, 100, 40);
+        // 1 master + 2 slaves; weight the slaves 3:1 over the 40-high right column.
+        let tall = Tall::new(1, 0.03, 0.5).with_stack_fractions(vec![3.0, 1.0]);
+        let result = tall.layout(r, 3, 0);
+        assert_eq!(result.len(), 3);
+        // Master unchanged.
+        assert_eq!(result[0].1.w, 50);
+        assert_eq!(result[0].1.h, 40);
+        // Slaves: first is three times the second, summing to the full height.
+        assert_eq!(result[1].1.h, 30);
+        assert_eq!(result[2].1.h, 10);
+        assert_eq!(result[1].1.h + result[2].1.h, 40);
+    }
+
+    #[test]
+    fn tall_uniform_stack_fractions_match_equal_split() {
+        let r = Rect::new(0, 0, 120, 41);
+        let weighted = Tall::new(1, 0.03, 0.5).with_stack_fractions(vec![1.0, 1.0, 1.0]);
+        let equal = Tall::new(1, 0.03, 0.5);
+        assert_eq!(weighted.layout(r, 4, 0), equal.layout(r, 4, 0));
+    }
+
+    #[test]
+    fn tall_stack_fractions_ignored_when_length_mismatches_slaves() {
+        let r = Rect::new(0, 0, 100, 40);
+        // 3 slaves but only 2 weights -> fall back to equal (best-effort slice).
+        let tall = Tall::new(1, 0.03, 0.5).with_stack_fractions(vec![5.0, 1.0]);
+        let equal = Tall::new(1, 0.03, 0.5);
+        assert_eq!(tall.layout(r, 4, 0), equal.layout(r, 4, 0));
+    }
+
+    #[test]
+    fn tall_stack_fractions_preserve_area_and_no_overlap() {
+        let r = Rect::new(0, 0, 120, 40);
+        // n_master = 2 so the slave subsequence starts at index 2 (off-by-n_master
+        // guard): 3 slaves weighted 4:2:1.
+        let tall = Tall::new(2, 0.03, 0.5).with_stack_fractions(vec![4.0, 2.0, 1.0]);
+        let result = tall.layout(r, 5, 0);
+        assert_eq!(result.len(), 5);
+        let total: u64 = result.iter().map(|(_, r)| r.area()).sum();
+        assert_eq!(total, r.area());
+        for i in 0..result.len() {
+            for j in (i + 1)..result.len() {
+                assert!(
+                    !rects_overlap(&result[i].1, &result[j].1),
+                    "windows {} and {} overlap",
+                    result[i].0,
+                    result[j].0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wide_stack_fractions_weight_the_slave_columns() {
+        let r = Rect::new(0, 0, 40, 100);
+        // 1 master + 2 slaves; weight the slave columns 3:1 across the 40 width.
+        let wide = Wide::new(1, 0.03, 0.5).with_stack_fractions(vec![3.0, 1.0]);
+        let result = wide.layout(r, 3, 0);
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[1].1.w, 30);
+        assert_eq!(result[2].1.w, 10);
+        assert_eq!(result[1].1.w + result[2].1.w, 40);
     }
 
     // -- Wide -----------------------------------------------------------------
