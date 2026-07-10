@@ -24,6 +24,6 @@ pub mod layout;
 pub mod stack;
 pub mod stackset;
 
-pub use layout::{Choose, Full, Layout, Rect, Tall, Wide, run_layout, run_layout_maybe};
+pub use layout::{Choose, Full, Layout, Rect, Spiral, Tall, Wide, run_layout, run_layout_maybe};
 pub use stack::Stack;
 pub use stackset::{RationalRect, Screen, StackSet, Workspace};

@@ -11,6 +11,7 @@
 //! | [`Full`] | Fullscreen the focused window                    |
 //! | [`Tall`] | Master left, stack right (xmonad default)        |
 //! | [`Wide`] | Master top, stack bottom                         |
+//! | [`Spiral`] | Fibonacci spiral, windows shrink inward        |
 //! | [`Choose`] | Cycle between multiple layouts (the `|||` combinator) |
 
 use std::any::Any;
@@ -194,8 +195,8 @@ impl Rect {
     /// Shrink by `gap` pixels on each side. Returns a zero-area rect if the
     /// gap is too large.
     pub fn shrink(&self, gap: u32) -> Rect {
-        let dw = gap * 2;
-        let dh = gap * 2;
+        let dw = gap.saturating_mul(2);
+        let dh = gap.saturating_mul(2);
         if self.w <= dw || self.h <= dh {
             return Rect {
                 x: self.x,
@@ -324,6 +325,8 @@ pub struct Tall {
 }
 
 impl Tall {
+    /// Create a `Tall` with the given master count, resize step, and master
+    /// width fraction. `ratio` is clamped to `0.0..=1.0`; the stack splits equally.
     pub fn new(n_master: usize, ratio_increment: f64, ratio: f64) -> Self {
         Tall {
             n_master,
@@ -506,6 +509,8 @@ pub struct Wide {
 }
 
 impl Wide {
+    /// Create a `Wide` with the given master count, resize step, and master
+    /// height fraction. `ratio` is clamped to `0.0..=1.0`; the stack splits equally.
     pub fn new(n_master: usize, ratio_increment: f64, ratio: f64) -> Self {
         Wide {
             n_master,
@@ -515,6 +520,7 @@ impl Wide {
         }
     }
 
+    /// `Wide 1 (3/100) (1/2)` — the mirrored xmonad `Tall` default.
     pub fn default_wide() -> Self {
         Wide::new(1, 3.0 / 100.0, 0.5)
     }
@@ -584,6 +590,102 @@ impl Layout for Wide {
 
     fn name(&self) -> &str {
         "Wide"
+    }
+
+    fn clone_box(&self) -> Box<dyn Layout> {
+        Box::new(self.clone())
+    }
+}
+
+// ── Spiral Layout ────────────────────────────────────────────────────────────
+
+/// Fibonacci spiral (xmonad `XMonad.Layout.Spiral`).
+///
+/// Each window takes `ratio` of the space remaining, and the split direction
+/// rotates clockwise east → south → west → north, so successive windows
+/// spiral inward. The last window takes everything left. With
+/// `ratio = 1/φ ≈ 0.618` this is the golden spiral; `0.5` halves at every
+/// step. Windows always tile the rect exactly (splits partition by
+/// construction).
+///
+/// Responds to [`Resize`] messages (adjusting `ratio`). There is no master
+/// area, so [`IncMasterN`] is ignored.
+#[derive(Debug, Clone)]
+pub struct Spiral {
+    /// How much `ratio` changes per Shrink/Expand message.
+    pub ratio_increment: f64,
+    /// Fraction of the remaining space each window keeps (0.0–1.0).
+    pub ratio: f64,
+}
+
+impl Spiral {
+    /// Create a `Spiral` with the given resize step and per-window space
+    /// fraction. `ratio` is clamped to `0.0..=1.0`.
+    pub fn new(ratio_increment: f64, ratio: f64) -> Self {
+        Spiral {
+            ratio_increment,
+            ratio: ratio.clamp(0.0, 1.0),
+        }
+    }
+
+    /// `Spiral (3/100) (1/φ)` — the golden-ratio spiral.
+    pub fn default_spiral() -> Self {
+        Spiral::new(3.0 / 100.0, 0.618)
+    }
+}
+
+impl Layout for Spiral {
+    fn layout(&self, rect: Rect, n: usize, _focused: usize) -> Vec<(usize, Rect)> {
+        if n == 0 {
+            return vec![];
+        }
+        let mut result = Vec::with_capacity(n);
+        let mut remaining = rect;
+        for i in 0..n {
+            if i == n - 1 {
+                result.push((i, remaining));
+                break;
+            }
+            // Direction cycles E, S, W, N. East/South take the first part of
+            // the split (left/top); West/North take the second (right/bottom),
+            // so the leftover walks the compass and the windows spiral inward.
+            let (mine, rest) = match i % 4 {
+                0 => remaining.split_horizontal(self.ratio),
+                1 => remaining.split_vertical(self.ratio),
+                2 => {
+                    let (rest, mine) = remaining.split_horizontal(1.0 - self.ratio);
+                    (mine, rest)
+                }
+                _ => {
+                    let (rest, mine) = remaining.split_vertical(1.0 - self.ratio);
+                    (mine, rest)
+                }
+            };
+            result.push((i, mine));
+            remaining = rest;
+        }
+        result
+    }
+
+    fn handle_message(&mut self, msg: &dyn Any) -> bool {
+        if let Some(resize) = msg.downcast_ref::<Resize>() {
+            match resize {
+                Resize::Shrink => {
+                    self.ratio = (self.ratio - self.ratio_increment).max(0.05);
+                    true
+                }
+                Resize::Expand => {
+                    self.ratio = (self.ratio + self.ratio_increment).min(0.95);
+                    true
+                }
+            }
+        } else {
+            false
+        }
+    }
+
+    fn name(&self) -> &str {
+        "Spiral"
     }
 
     fn clone_box(&self) -> Box<dyn Layout> {
@@ -1397,5 +1499,105 @@ mod tests {
             let total: u64 = result.iter().map(|(_, r)| r.area()).sum();
             assert_eq!(total, r.area(), "Wide n={}", n);
         }
+    }
+
+    // -- Spiral ----------------------------------------------------------------
+
+    #[test]
+    fn spiral_zero_windows_empty() {
+        assert!(Spiral::default_spiral().layout(screen(), 0, 0).is_empty());
+    }
+
+    #[test]
+    fn spiral_one_window_fullscreen() {
+        let result = Spiral::default_spiral().layout(screen(), 1, 0);
+        assert_eq!(result, vec![(0, screen())]);
+    }
+
+    #[test]
+    fn spiral_two_windows_split_left_right() {
+        // First split is eastward: window 0 left at ratio, window 1 the rest.
+        let result = Spiral::new(0.03, 0.5).layout(screen(), 2, 0);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].1, Rect::new(0, 0, 60, 40));
+        assert_eq!(result[1].1, Rect::new(60, 0, 60, 40));
+    }
+
+    #[test]
+    fn spiral_direction_rotates_east_south_west_north() {
+        // ratio 0.5, 120x40: w0 left half, w1 top-right quarter, w2
+        // bottom-right-right eighth, w3 the bottom slice under it, w4 the
+        // leftover pocket. Assert the compass walk via relative positions.
+        let result = Spiral::new(0.03, 0.5).layout(screen(), 5, 0);
+        assert_eq!(result.len(), 5);
+        let rects: Vec<Rect> = result.iter().map(|(_, r)| *r).collect();
+        // w0: full-height west slab.
+        assert_eq!(rects[0], Rect::new(0, 0, 60, 40));
+        // w1: north slab of the remainder.
+        assert_eq!(rects[1], Rect::new(60, 0, 60, 20));
+        // w2: east slab of what's left (right of w3/w4).
+        assert!(rects[2].x > rects[3].x, "w2 sits east of w3");
+        assert_eq!(rects[2].y, 20);
+        // w3: south slab (below w4's pocket).
+        assert!(rects[3].y > rects[4].y, "w3 sits south of w4");
+        // w4: the inner leftover pocket, strictly smallest.
+        let min_area = rects.iter().map(Rect::area).min().unwrap();
+        assert_eq!(rects[4].area(), min_area, "last window is the innermost");
+    }
+
+    #[test]
+    fn spiral_total_area_equals_screen_area() {
+        // Splits partition by construction; no cells lost or double-covered
+        // for any count or ratio.
+        for ratio in [0.3, 0.5, 0.618, 0.8] {
+            for n in 1..=9 {
+                let result = Spiral::new(0.03, ratio).layout(screen(), n, 0);
+                assert_eq!(result.len(), n);
+                let total: u64 = result.iter().map(|(_, r)| r.area()).sum();
+                assert_eq!(total, screen().area(), "Spiral ratio={ratio} n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn spiral_rects_fit_within_screen() {
+        let s = screen();
+        for n in 1..=9 {
+            for (_, r) in Spiral::default_spiral().layout(s, n, 0) {
+                assert!(r.x >= s.x && r.y >= s.y, "n={n}");
+                assert!(r.x + r.w as i32 <= s.x + s.w as i32, "n={n}");
+                assert!(r.y + r.h as i32 <= s.y + s.h as i32, "n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn spiral_respects_screen_origin() {
+        let r = Rect::new(10, 20, 100, 40);
+        let result = Spiral::default_spiral().layout(r, 3, 0);
+        assert_eq!(result[0].1.x, 10);
+        assert_eq!(result[0].1.y, 20);
+    }
+
+    #[test]
+    fn spiral_resize_messages_adjust_ratio_and_clamp() {
+        let mut spiral = Spiral::new(0.1, 0.5);
+        assert!(spiral.handle_message(&Resize::Expand));
+        assert!((spiral.ratio - 0.6).abs() < 1e-9);
+        for _ in 0..20 {
+            spiral.handle_message(&Resize::Shrink);
+        }
+        assert!(spiral.ratio >= 0.05 - 1e-9);
+        // No master area: IncMasterN is ignored.
+        assert!(!spiral.handle_message(&IncMasterN(1)));
+    }
+
+    #[test]
+    fn spiral_via_run_layout() {
+        let stack = make_stack(4);
+        let result = run_layout(&Spiral::default_spiral(), screen(), &stack);
+        assert_eq!(result.len(), 4);
+        let total: u64 = result.iter().map(|(_, r)| r.area()).sum();
+        assert_eq!(total, screen().area());
     }
 }
