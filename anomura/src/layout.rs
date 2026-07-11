@@ -616,6 +616,13 @@ pub struct Spiral {
     pub ratio_increment: f64,
     /// Fraction of the remaining space each window keeps (0.0–1.0).
     pub ratio: f64,
+    /// Optional per-step cut weights. A step with a finite, positive weight
+    /// uses the effective fraction `(ratio * weight).clamp(0.05, 0.95)` at its
+    /// cut; any other step (missing entry, empty vec, non-finite or
+    /// non-positive weight) uses the bare `ratio`, so an unweighted spiral
+    /// renders exactly as before. The last window takes the remainder and owns
+    /// no cut, so its entry is unused.
+    pub step_weights: Vec<f64>,
 }
 
 impl Spiral {
@@ -625,12 +632,28 @@ impl Spiral {
         Spiral {
             ratio_increment,
             ratio: ratio.clamp(0.0, 1.0),
+            step_weights: Vec::new(),
         }
     }
 
     /// `Spiral (3/100) (1/φ)` — the golden-ratio spiral.
     pub fn default_spiral() -> Self {
         Spiral::new(3.0 / 100.0, 0.618)
+    }
+
+    /// Set the per-step cut weights (see [`Spiral::step_weights`]).
+    pub fn with_step_weights(mut self, weights: Vec<f64>) -> Self {
+        self.step_weights = weights;
+        self
+    }
+
+    /// The fraction applied at step `i`: the shared `ratio`, scaled by the
+    /// step's weight when one is present and sane.
+    fn step_ratio(&self, i: usize) -> f64 {
+        match self.step_weights.get(i) {
+            Some(&w) if w.is_finite() && w > 0.0 => (self.ratio * w).clamp(0.05, 0.95),
+            _ => self.ratio,
+        }
     }
 }
 
@@ -646,18 +669,19 @@ impl Layout for Spiral {
                 result.push((i, remaining));
                 break;
             }
+            let ratio = self.step_ratio(i);
             // Direction cycles E, S, W, N. East/South take the first part of
             // the split (left/top); West/North take the second (right/bottom),
             // so the leftover walks the compass and the windows spiral inward.
             let (mine, rest) = match i % 4 {
-                0 => remaining.split_horizontal(self.ratio),
-                1 => remaining.split_vertical(self.ratio),
+                0 => remaining.split_horizontal(ratio),
+                1 => remaining.split_vertical(ratio),
                 2 => {
-                    let (rest, mine) = remaining.split_horizontal(1.0 - self.ratio);
+                    let (rest, mine) = remaining.split_horizontal(1.0 - ratio);
                     (mine, rest)
                 }
                 _ => {
-                    let (rest, mine) = remaining.split_vertical(1.0 - self.ratio);
+                    let (rest, mine) = remaining.split_vertical(1.0 - ratio);
                     (mine, rest)
                 }
             };
@@ -1599,5 +1623,80 @@ mod tests {
         assert_eq!(result.len(), 4);
         let total: u64 = result.iter().map(|(_, r)| r.area()).sum();
         assert_eq!(total, screen().area());
+    }
+
+    // -- Spiral per-step weights -----------------------------------------------
+
+    #[test]
+    fn spiral_empty_weights_identical_to_unweighted() {
+        // The back-compat invariant: an empty weights vec must render
+        // byte-identical geometry to a plain Spiral, for every ratio and count.
+        for ratio in [0.3, 0.5, 0.618, 0.8] {
+            for n in 0..=9 {
+                let plain = Spiral::new(0.03, ratio).layout(screen(), n, 0);
+                let weighted =
+                    Spiral::new(0.03, ratio)
+                        .with_step_weights(vec![])
+                        .layout(screen(), n, 0);
+                assert_eq!(plain, weighted, "ratio={ratio} n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn spiral_weight_grows_own_window_and_still_tiles() {
+        // A weight > 1.0 at step 0 enlarges window 0's cut along its axis
+        // (eastward first split) and shrinks everything inward; area still
+        // partitions the screen exactly.
+        let base = Spiral::new(0.03, 0.5).layout(screen(), 4, 0);
+        let grown = Spiral::new(0.03, 0.5)
+            .with_step_weights(vec![1.6])
+            .layout(screen(), 4, 0);
+        assert!(grown[0].1.w > base[0].1.w, "weighted step 0 is wider");
+        let total: u64 = grown.iter().map(|(_, r)| r.area()).sum();
+        assert_eq!(total, screen().area(), "still tiles exactly");
+    }
+
+    #[test]
+    fn spiral_last_index_weight_is_inert() {
+        // The last window takes the remainder and owns no cut, so a weight at
+        // index n-1 (and beyond) changes nothing.
+        let plain = Spiral::new(0.03, 0.5).layout(screen(), 3, 0);
+        let tail = Spiral::new(0.03, 0.5)
+            .with_step_weights(vec![1.0, 1.0, 2.0, 9.0])
+            .layout(screen(), 3, 0);
+        assert_eq!(plain, tail);
+    }
+
+    #[test]
+    fn spiral_short_vec_degrades_to_unit_weight() {
+        // Only step 0 is weighted; steps beyond the vec behave as weight 1.0,
+        // so they match the unweighted layout for those cuts.
+        let weighted = Spiral::new(0.03, 0.5)
+            .with_step_weights(vec![1.4])
+            .layout(screen(), 5, 0);
+        let plain = Spiral::new(0.03, 0.5).layout(screen(), 5, 0);
+        // Step 0 differs; the remainder still tiles and stays on-screen.
+        assert_ne!(weighted[0].1, plain[0].1);
+        let total: u64 = weighted.iter().map(|(_, r)| r.area()).sum();
+        assert_eq!(total, screen().area());
+    }
+
+    #[test]
+    fn spiral_extreme_and_bad_weights_saturate_or_ignore() {
+        // An extreme weight clamps the effective fraction to 0.05..=0.95 and
+        // never yields a zero-area or out-of-bounds split; non-finite and
+        // non-positive weights fall back to the bare ratio.
+        for w in [1e9_f64, f64::NAN, f64::INFINITY, -3.0, 0.0] {
+            let result = Spiral::new(0.03, 0.5)
+                .with_step_weights(vec![w])
+                .layout(screen(), 4, 0);
+            assert_eq!(result.len(), 4);
+            let total: u64 = result.iter().map(|(_, r)| r.area()).sum();
+            assert_eq!(total, screen().area(), "w={w} still tiles");
+            for (_, r) in &result {
+                assert!(r.w > 0 && r.h > 0, "w={w} produced a zero-size rect");
+            }
+        }
     }
 }
