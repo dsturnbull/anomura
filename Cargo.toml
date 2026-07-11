@@ -1,5 +1,5 @@
 [workspace]
-members = ["anomura"]
+members = ["anomura", "anomura-demo"]
 resolver = "2"
 
 [workspace.package]
